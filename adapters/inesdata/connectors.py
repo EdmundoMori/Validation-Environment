@@ -265,6 +265,9 @@ class INESDataConnectorsAdapter:
         for connector in connectors:
             if not self.wait_for_connector_ready(connector):
                 print(f"Connector not ready: {connector}")
+                return False
+
+        return True
 
     def load_connector_credentials(self, connector_name):
         creds_file = self.config.connector_credentials_path(connector_name)

@@ -1421,13 +1421,16 @@ class INESDataInfrastructureAdapter:
 
         print("\nDeploying common services...")
         common_release_exists = self._common_services_release_exists()
+        # Fresh installs can take several minutes because keycloak config hooks
+        # and stateful pods need extra startup time.
+        initial_common_timeout = max(int(getattr(self.config, "TIMEOUT_POD_WAIT", 120)), 180)
         common_services_deployed = self.deploy_helm_release(
             self.config.helm_release_common(),
             self.config.NS_COMMON,
             values_path,
             cwd=common_dir,
             wait=False,
-            timeout_seconds=None if common_release_exists else 45,
+            timeout_seconds=None if common_release_exists else initial_common_timeout,
         )
         if not common_services_deployed and not self._common_services_release_recoverable_after_helm_failure():
             self._fail("Error deploying common services")

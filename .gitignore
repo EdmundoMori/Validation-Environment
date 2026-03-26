@@ -93,4 +93,5 @@ Thumbs.db
 # =========================
 logs/
 docs_/
-bugs/
+bugs/inesdata-testing/deployments/DEV/demo/
+inesdata-testing/deployments/DEV/demo/
