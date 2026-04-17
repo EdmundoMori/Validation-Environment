@@ -555,7 +555,7 @@ def run_seed_assets_pipeline(args):
 
     command = " ".join(shlex.quote(part) for part in command_parts)
     if run(command, cwd=project_dir()) is None:
-        raise RuntimeError("Step 6 assets seeding failed")
+        raise RuntimeError("Step 8 assets seeding failed")
 
 
 def _normalize_http_url(value: str) -> str:
@@ -636,7 +636,7 @@ def _select_manifest_for_deploy(args, manifest_path: str, deploy_target: str) ->
 
 
 def step_1_build(args) -> str:
-    print("\n[Step 3/7] Build/rebuild local images from adapters/inesdata/sources")
+    print("\n[Step 3/8] Build/rebuild local images from adapters/inesdata/sources")
     return run_local_image_build(args)
 
 
@@ -759,7 +759,7 @@ def prefetch_base_images():
 
 
 def step_2_common_services(args, adapter):
-    print("\n[Step 1/7] Cluster setup and common services")
+    print("\n[Step 1/8] Cluster setup and common services")
 
     if args.skip_level1:
         print("Cluster setup skipped (--skip-level1)")
@@ -773,7 +773,7 @@ def step_2_common_services(args, adapter):
 
 
 def step_2_manual_network_prerequisites(args, prompt_user: bool = True):
-    print("\n[Step 2/7] Manual network prerequisites (tunnel + ingress port-forward)")
+    print("\n[Step 2/8] Manual network prerequisites (tunnel + ingress port-forward)")
 
     if prompt_user:
         if not wait_for_manual_confirmation(args.manual_ready):
@@ -793,7 +793,7 @@ def step_2_manual_network_prerequisites(args, prompt_user: bool = True):
 
 
 def step_3_dataspace(args, adapter_bootstrap, manifest_path: str):
-    print("\n[Step 4/7] Dataspace deployment (local images)")
+    print("\n[Step 4/8] Dataspace deployment (local images)")
 
     if not verify_manual_actions(timeout_seconds=args.manual_check_timeout):
         raise RuntimeError(
@@ -810,7 +810,7 @@ def step_3_dataspace(args, adapter_bootstrap, manifest_path: str):
 
 
 def step_4_connectors(args, adapter_bootstrap, manifest_path: str):
-    print("\n[Step 5/7] Connectors deployment (local images)")
+    print("\n[Step 5/8] Connectors deployment (local images)")
     selected_manifest = _select_manifest_for_deploy(args, manifest_path, "connectors")
     print("Applying connectors bootstrap workflow...")
     connectors = adapter_bootstrap.deploy_connectors()
@@ -828,7 +828,7 @@ def step_4_connectors(args, adapter_bootstrap, manifest_path: str):
 
 def step_5_validation(args, adapter, adapter_bootstrap, manifest_path: str):
     if args.skip_validation:
-        print("\n[Step 6/7] Validation skipped (--skip-validation)")
+        print("\n[Step 6/8] Validation skipped (--skip-validation)")
         return
 
     try:
@@ -852,16 +852,66 @@ def step_5_validation(args, adapter, adapter_bootstrap, manifest_path: str):
 
         _ensure_validation_prerequisites(args, adapter)
 
-    print("\n[Step 6/7] Validation tests")
+    print("\n[Step 6/8] Validation tests")
     run_validation_pipeline()
 
 
-def step_6_seed_assets(args):
-    if args.skip_seed_assets:
-        print("\n[Step 7/7] Assets seeding skipped (--skip-seed-assets)")
+def run_model_server_deploy(args):
+    """Build model-server image, load into minikube, and apply K8s manifest."""
+    sources_dir = os.path.join(project_dir(), "adapters", "inesdata", "sources", "model-server")
+    dockerfile = os.path.join(sources_dir, "Dockerfile")
+    k8s_manifest = os.path.join(sources_dir, "k8s-model-server.yaml")
+
+    if not os.path.isfile(dockerfile):
+        raise RuntimeError(f"Model server Dockerfile not found: {dockerfile}")
+    if not os.path.isfile(k8s_manifest):
+        raise RuntimeError(f"Model server K8s manifest not found: {k8s_manifest}")
+
+    print("Building model-server Docker image...")
+    if run(f"docker build -t model-server:latest {shlex.quote(sources_dir)}", cwd=project_dir()) is None:
+        raise RuntimeError("model-server Docker image build failed")
+
+    print("Loading model-server image into minikube...")
+    load_cmd = f"minikube -p {shlex.quote(args.minikube_profile)} image load model-server:latest"
+    if run(load_cmd) is None:
+        print("Direct load failed; trying eval minikube docker-env approach...")
+        fallback = (
+            f"eval $(minikube -p {shlex.quote(args.minikube_profile)} docker-env) && "
+            f"docker build -t model-server:latest {shlex.quote(sources_dir)}"
+        )
+        if run(fallback, cwd=project_dir()) is None:
+            raise RuntimeError("Failed to load model-server image into minikube")
+
+    print("Applying model-server Kubernetes manifest...")
+    if run(f"kubectl apply -f {shlex.quote(k8s_manifest)}") is None:
+        raise RuntimeError("kubectl apply for model-server failed")
+
+    print("Waiting for model-server pod to become ready...")
+    wait_cmd = (
+        f"kubectl -n {shlex.quote(args.namespace)} rollout status deployment/model-server "
+        f"--timeout=120s"
+    )
+    if run(wait_cmd) is None:
+        raise RuntimeError("model-server deployment did not become ready within 120s")
+
+    print("Model server deployed successfully.")
+
+
+def step_7_model_server(args):
+    if args.skip_model_server:
+        print("\n[Step 7/8] Model server deployment skipped (--skip-model-server)")
         return
 
-    print("\n[Step 7/7] Initialize connector data (vocabulary + ML assets)")
+    print("\n[Step 7/8] Deploy ML Model Server (25 mock endpoints)")
+    run_model_server_deploy(args)
+
+
+def step_8_seed_assets(args):
+    if args.skip_seed_assets:
+        print("\n[Step 8/8] Assets seeding skipped (--skip-seed-assets)")
+        return
+
+    print("\n[Step 8/8] Initialize connector data (vocabulary + ML assets + contracts)")
     run_seed_assets_pipeline(args)
 
 
@@ -892,7 +942,8 @@ def execute(args):
     manifest_path = step_3_dataspace(args, adapter_bootstrap, manifest_path)
     manifest_path = step_4_connectors(args, adapter_bootstrap, manifest_path)
     step_5_validation(args, adapter, adapter_bootstrap, manifest_path)
-    step_6_seed_assets(args)
+    step_7_model_server(args)
+    step_8_seed_assets(args)
 
     print("\nLocal deployment completed with local images from adapters/inesdata/sources")
     return 0
@@ -919,7 +970,7 @@ def show_menu(args):
         print("LOCAL INESDATA DEPLOYMENT")
         print("=" * 60)
         print("\n[Full Deployment]")
-        print("0 - Run all steps (1-7) sequentially")
+        print("0 - Run all steps (1-8) sequentially")
         print("\n[Individual Steps]")
         print("1 - Step 1: Setup cluster + deploy common services")
         print("2 - Step 2: Confirm tunnel + ingress port-forward")
@@ -927,7 +978,8 @@ def show_menu(args):
         print("4 - Step 4: Deploy dataspace (local images)")
         print("5 - Step 5: Deploy connectors (local images)")
         print("6 - Step 6: Run validation tests")
-        print("7 - Step 7: Seed vocabulary + ML assets")
+        print("7 - Step 7: Deploy ML Model Server")
+        print("8 - Step 8: Seed vocabulary + ML assets + contracts")
         print("\n[Control]")
         print("Q - Exit")
         print("=" * 60)
@@ -959,7 +1011,9 @@ def show_menu(args):
             elif choice == "6":
                 step_5_validation(args, adapter, adapter_bootstrap, manifest_path)
             elif choice == "7":
-                step_6_seed_assets(args)
+                step_7_model_server(args)
+            elif choice == "8":
+                step_8_seed_assets(args)
             else:
                 print("\nInvalid selection. Please try again.\n")
         except KeyboardInterrupt:
@@ -1032,12 +1086,13 @@ def parse_args():
     parser.add_argument("--skip-level1", action="store_true", help="Skip cluster setup inside Step 2")
     parser.add_argument("--skip-level2", action="store_true", help="Skip common services deployment inside Step 2")
     parser.add_argument("--skip-validation", action="store_true", help="Skip validation phase")
-    parser.add_argument("--skip-seed-assets", action="store_true", help="Skip Step 6 ML assets initialization")
+    parser.add_argument("--skip-model-server", action="store_true", help="Skip Step 7 model server deployment")
+    parser.add_argument("--skip-seed-assets", action="store_true", help="Skip Step 8 ML assets initialization")
     parser.add_argument(
         "--seed-assets-count",
         type=int,
         default=8,
-        help="Assets to insert per connector in Step 6 (default: 8)",
+        help="InesDataStore assets to insert per connector in Step 8 (default: 8; HttpData models are always 25)",
     )
     parser.add_argument(
         "--seed-connectors",
@@ -1046,8 +1101,8 @@ def parse_args():
     )
     parser.add_argument(
         "--seed-credentials-dir",
-        default=os.path.join(project_dir(), "inesdata-testing", "deployments", "DEV", "demo"),
-        help="Credentials directory for Step 6 (default: inesdata-testing/deployments/DEV/demo)",
+        default=os.path.join(project_dir(), "inesdata-deployment", "deployments", "DEV", "demo"),
+        help="Credentials directory for Step 8 (default: inesdata-deployment/deployments/DEV/demo)",
     )
     parser.add_argument(
         "--seed-vocabulary-id",

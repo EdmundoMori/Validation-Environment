@@ -150,6 +150,60 @@ run_cmd() {
   fi
 }
 
+load_image_into_minikube() {
+  local full_image="$1"
+  local load_output=""
+  local load_rc=0
+  local fallback_output=""
+  local fallback_rc=0
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[DRY-RUN] minikube -p \"$MINIKUBE_PROFILE\" image load \"$full_image\""
+    return 0
+  fi
+
+  set +e
+  load_output="$(minikube -p "$MINIKUBE_PROFILE" image load "$full_image" 2>&1)"
+  load_rc=$?
+  set -e
+
+  if [[ "$load_rc" -eq 0 ]]; then
+    [[ -n "$load_output" ]] && echo "$load_output"
+    sleep 1
+    return 0
+  fi
+
+  if [[ "$load_rc" -eq 137 || "$load_output" == *"Killed"* ]]; then
+    echo "minikube image load was killed while loading $full_image. Retrying with streamed docker load fallback..." >&2
+  else
+    echo "minikube image load failed for $full_image. Retrying with streamed docker load fallback..." >&2
+  fi
+  [[ -n "$load_output" ]] && echo "$load_output" >&2
+
+  if ! docker image inspect "$full_image" >/dev/null 2>&1; then
+    echo "Local Docker image not found for fallback: $full_image" >&2
+    return "$load_rc"
+  fi
+
+  minikube -p "$MINIKUBE_PROFILE" image rm "$full_image" >/dev/null 2>&1 || true
+  minikube -p "$MINIKUBE_PROFILE" ssh "docker rmi -f $full_image >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+
+  set +e
+  fallback_output="$(docker save "$full_image" | minikube -p "$MINIKUBE_PROFILE" ssh "docker load" 2>&1)"
+  fallback_rc=$?
+  set -e
+
+  if [[ "$fallback_rc" -eq 0 ]]; then
+    [[ -n "$fallback_output" ]] && echo "$fallback_output"
+    sleep 1
+    return 0
+  fi
+
+  echo "Fallback docker load also failed for $full_image" >&2
+  [[ -n "$fallback_output" ]] && echo "$fallback_output" >&2
+  return "$fallback_rc"
+}
+
 resolve_manifest() {
   if [[ -n "$MANIFEST_FILE" ]]; then
     return
@@ -462,7 +516,7 @@ esac
 for key in "${load_keys[@]}"; do
   full_image="${IMAGE_BY_COMPONENT[$key]}"
   echo "$key -> $full_image"
-  run_cmd "minikube -p \"$MINIKUBE_PROFILE\" image load \"$full_image\""
+  load_image_into_minikube "$full_image"
 done
 
 if [[ "$RUN_DEPLOY" -eq 0 ]]; then
