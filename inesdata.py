@@ -576,6 +576,79 @@ def wait_for_vault_pod(namespace=Config.NS_COMMON, timeout=None):
         time.sleep(1)
 
 
+def _vault_status_command(pod_name, namespace):
+    return f"kubectl exec {pod_name} -n {namespace} -- vault status -format=json"
+
+
+def _read_vault_status(pod_name, namespace):
+    command = _vault_status_command(pod_name, namespace)
+
+    try:
+        result = subprocess.run(
+            command,
+            shell=True,
+            text=True,
+            capture_output=True,
+        )
+    except Exception as exc:
+        return None, f"execution error: {exc}"
+
+    stdout_text = (result.stdout or "").strip()
+    stderr_text = (result.stderr or "").strip()
+    diagnostic = "\n".join(part for part in (stdout_text, stderr_text) if part)
+
+    if result.returncode not in (0, 2):
+        if diagnostic:
+            return None, diagnostic
+        return None, f"vault status returned exit code {result.returncode}"
+
+    if not stdout_text:
+        return None, diagnostic or "vault status produced no JSON output"
+
+    try:
+        return json.loads(stdout_text), None
+    except json.JSONDecodeError as exc:
+        if diagnostic:
+            return None, f"{diagnostic}\nJSON decode error: {exc}"
+        return None, f"JSON decode error: {exc}"
+
+
+def _load_vault_keys():
+    vault_file_path = Config.vault_keys_path()
+
+    try:
+        with open(vault_file_path, "r", encoding="utf-8") as handle:
+            keys = json.load(handle)
+    except FileNotFoundError:
+        return None, "Vault keys file not found"
+    except json.JSONDecodeError:
+        return None, "Vault keys file corrupted"
+    except OSError as exc:
+        return None, f"Could not read Vault keys file: {exc}"
+
+    return keys, None
+
+
+def _extract_vault_keys(keys):
+    unseal_key = (keys or {}).get("unseal_keys_hex", [None])[0]
+    root_token = (keys or {}).get("root_token")
+    return unseal_key, root_token
+
+
+def _wait_for_vault_ready(pod_name, namespace, timeout, poll_interval):
+    deadline = time.time() + max(int(timeout), 1)
+
+    while time.time() <= deadline:
+        status_data, _error = _read_vault_status(pod_name, namespace)
+        if status_data and status_data.get("initialized") and not status_data.get("sealed"):
+            print("Vault ready and unsealed")
+            return True
+        time.sleep(max(poll_interval, 1))
+
+    print("Vault did not become ready and unsealed in time")
+    return False
+
+
 def setup_vault(namespace=Config.NS_COMMON):
     """Configure Vault: init, unseal, and enable KV v2."""
     print("\nConfiguring Vault...")
@@ -589,25 +662,25 @@ def setup_vault(namespace=Config.NS_COMMON):
     if not wait_for_pod_running(pod_name, namespace):
         return False
 
-    # Check status
-    status_json = run_silent(
-        f"kubectl exec {pod_name} -n {namespace} -- vault status -format=json"
-    )
-
+    status_data, status_error = _read_vault_status(pod_name, namespace)
     initialized = False
     sealed = True
-
-    if status_json:
-        try:
-            data = json.loads(status_json)
-            initialized = data.get("initialized", False)
-            sealed = data.get("sealed", True)
-            print(f"Vault status: initialized={initialized}, sealed={sealed}")
-        except Exception as e:
-            print(f"Error parsing Vault status: {e}")
-            return False
-
     vault_file_path = Config.vault_keys_path()
+
+    if status_data:
+        initialized = status_data.get("initialized", False)
+        sealed = status_data.get("sealed", True)
+        print(f"Vault status: initialized={initialized}, sealed={sealed}")
+    elif os.path.exists(vault_file_path):
+        print(
+            "Vault status unavailable. Reusing existing Vault keys and assuming the pod needs unseal. "
+            f"Details: {status_error or 'no additional diagnostics'}"
+        )
+        initialized = True
+        sealed = True
+    else:
+        print(f"Could not get Vault status: {status_error or 'no additional diagnostics'}")
+        return False
 
     # Initialize if needed
     if not initialized:
@@ -635,18 +708,12 @@ def setup_vault(namespace=Config.NS_COMMON):
         print("Vault already initialized")
 
     # Read keys
-    try:
-        with open(vault_file_path, "r") as f:
-            keys = json.load(f)
-    except FileNotFoundError:
-        print("Error: Vault keys file not found")
-        return False
-    except json.JSONDecodeError:
-        print("Error: Vault keys file corrupted")
+    keys, keys_error = _load_vault_keys()
+    if not keys:
+        print(f"Error: {keys_error}")
         return False
 
-    unseal_key = keys.get("unseal_keys_hex", [None])[0]
-    root_token = keys.get("root_token")
+    unseal_key, root_token = _extract_vault_keys(keys)
 
     if not unseal_key or not root_token:
         print("Error: Invalid keys in Vault keys file")
@@ -699,19 +766,15 @@ def setup_vault(namespace=Config.NS_COMMON):
         print("KV v2 engine already enabled")
 
     # Final status
-    final_status_json = run_silent(
-        f"kubectl exec {pod_name} -n {namespace} -- vault status -format=json"
-    )
+    final_status_data, final_status_error = _read_vault_status(pod_name, namespace)
 
-    if not final_status_json:
-        print("Error: Could not get final Vault status")
+    if not final_status_data:
+        print(f"Error: Could not get final Vault status: {final_status_error or 'no additional diagnostics'}")
         return False
 
     try:
-        status_data = json.loads(final_status_json)
-
-        initialized = status_data.get("initialized", False)
-        sealed = status_data.get("sealed", True)
+        initialized = final_status_data.get("initialized", False)
+        sealed = final_status_data.get("sealed", True)
 
         print("\nVault final status:")
         print(f"  Initialized: {initialized}")
@@ -734,38 +797,53 @@ def ensure_vault_unsealed():
         print("Vault pod not found")
         return False
 
-    status = run_silent(
-        f"kubectl exec {pod} -n {Config.NS_COMMON} -- vault status -format=json"
-    )
+    status_data, status_error = _read_vault_status(pod, Config.NS_COMMON)
+    keys, keys_error = _load_vault_keys()
 
-    if not status:
-        print("Could not get Vault status")
-        return False
-
-    data = json.loads(status)
-
-    if not data.get("initialized"):
+    if status_data and not status_data.get("initialized"):
         print("Vault not initialized")
         return False
 
-    if data.get("sealed"):
+    should_unseal = False
+    if status_data is None:
+        if not keys:
+            print(f"Could not get Vault status: {status_error or 'no additional diagnostics'}")
+            return False
+        print(
+            "Vault status unavailable. Attempting unseal using existing keys. "
+            f"Details: {status_error or 'no additional diagnostics'}"
+        )
+        should_unseal = True
+    elif status_data.get("sealed"):
+        should_unseal = True
+
+    if should_unseal:
         print("Vault sealed. Running unseal...")
 
-        with open(Config.vault_keys_path()) as f:
-            keys = json.load(f)
+        if not keys:
+            print(f"Vault keys unavailable: {keys_error}")
+            return False
 
-        unseal_key = keys["unseal_keys_hex"][0]
+        unseal_key, _root_token = _extract_vault_keys(keys)
+        if not unseal_key:
+            print("Vault keys file does not contain an unseal key")
+            return False
 
-        run(
+        unseal_result = run(
             f"kubectl exec {pod} -n {Config.NS_COMMON} "
-            f"-- vault operator unseal {unseal_key}"
+            f"-- vault operator unseal {unseal_key}",
+            check=False,
         )
+
+        if unseal_result is None:
+            print("Vault unseal command failed")
+            return False
 
         print("Vault unsealed")
     else:
         print("Vault already unsealed")
 
-    return True
+    return _wait_for_vault_ready(pod, Config.NS_COMMON, timeout=30, poll_interval=2)
 
 
 # =========================================================

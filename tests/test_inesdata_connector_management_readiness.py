@@ -49,6 +49,7 @@ class ConnectorManagementReadinessTests(unittest.TestCase):
     def test_validate_connectors_deployment_requires_management_api(self):
         adapter = self._make_adapter()
         adapter.wait_for_connector_ready = lambda connector: True
+        adapter.wait_for_protocol_api_ready = lambda connector: True
         calls = []
 
         def fake_management_ready(connector):
@@ -69,6 +70,7 @@ class ConnectorManagementReadinessTests(unittest.TestCase):
         adapter = self._make_adapter()
         adapter.wait_for_connector_ready = lambda connector: True
         adapter.wait_for_management_api_ready = lambda connector: True
+        adapter.wait_for_protocol_api_ready = lambda connector: True
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -76,6 +78,26 @@ class ConnectorManagementReadinessTests(unittest.TestCase):
 
         self.assertTrue(result)
         self.assertIn("All connectors reachable", output.getvalue())
+
+    def test_validate_connectors_deployment_requires_protocol_api(self):
+        adapter = self._make_adapter()
+        adapter.wait_for_connector_ready = lambda connector: True
+        adapter.wait_for_management_api_ready = lambda connector: True
+        calls = []
+
+        def fake_protocol_ready(connector):
+            calls.append(connector)
+            return connector != "conn-b"
+
+        adapter.wait_for_protocol_api_ready = fake_protocol_ready
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = adapter.validate_connectors_deployment(["conn-a", "conn-b"])
+
+        self.assertFalse(result)
+        self.assertEqual(calls, ["conn-a", "conn-b"])
+        self.assertIn("Protocol API not reachable: conn-b", output.getvalue())
 
     def test_validate_connectors_deployment_ignores_interface_rollout_pods(self):
         def run_silent_with_interface_rollout(_cmd, cwd=None):
@@ -97,6 +119,7 @@ class ConnectorManagementReadinessTests(unittest.TestCase):
         )
         adapter.wait_for_connector_ready = lambda connector: True
         adapter.wait_for_management_api_ready = lambda connector: True
+        adapter.wait_for_protocol_api_ready = lambda connector: True
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

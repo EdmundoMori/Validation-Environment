@@ -11,7 +11,8 @@ MINIKUBE_PROFILE="minikube"
 REGISTRY_HOST="local"
 REGISTRY_NAMESPACE="inesdata"
 IMAGE_TAG="dev"
-MANIFEST_FILE="${MANIFESTS_DIR:-/tmp/inesdata-manifests}/images-fast-step1.tsv"
+MANIFESTS_DIR="${MANIFESTS_DIR:-/tmp/inesdata-manifests}"
+MANIFEST_FILE=""
 COMPONENTS_CSV=""
 REFRESH_RUNTIME=0
 SKIP_MINIKUBE_LOAD=0
@@ -215,7 +216,11 @@ prepare_component_artifacts() {
 
 minikube_profile_exists() {
   local profile="$1"
-  minikube profile list 2>/dev/null | awk 'NR>1 {print $1}' | grep -Fxq "$profile"
+  if minikube -p "$profile" status >/dev/null 2>&1; then
+    return 0
+  fi
+
+  minikube profile list --output json 2>/dev/null | grep -Fq "\"Name\":\"$profile\""
 }
 
 ensure_minikube_running_if_exists() {
@@ -252,8 +257,10 @@ collect_image_refs() {
 
 remove_all_inesdata_images() {
   local minikube_available=0
-  if ensure_minikube_running_if_exists "$MINIKUBE_PROFILE"; then
-    minikube_available=1
+  if [[ "$SKIP_MINIKUBE_LOAD" -eq 0 ]]; then
+    if ensure_minikube_running_if_exists "$MINIKUBE_PROFILE"; then
+      minikube_available=1
+    fi
   fi
 
   local docker_refs
@@ -291,7 +298,7 @@ prune_component_images_before_build() {
     docker rmi -f "$image_ref" >/dev/null 2>&1 || true
   done <<< "$docker_refs"
 
-  if minikube_profile_exists "$MINIKUBE_PROFILE"; then
+  if [[ "$SKIP_MINIKUBE_LOAD" -eq 0 ]] && minikube_profile_exists "$MINIKUBE_PROFILE"; then
     local mini_refs
     mini_refs="$(minikube -p "$MINIKUBE_PROFILE" image ls 2>/dev/null | grep -E "${full_repo}:" || true)"
     while IFS= read -r image_ref; do
@@ -363,8 +370,52 @@ resolve_target_components() {
   printf '%s\n' "${resolved[@]}"
 }
 
+is_full_initial_manifest_target() {
+  [[ "$MODE" == "initial" ]] || return 1
+  [[ "${#TARGET_COMPONENTS[@]}" -eq "${#COMPONENT_KEYS[@]}" ]] || return 1
+
+  local component
+  local selected
+  for component in "${COMPONENT_KEYS[@]}"; do
+    for selected in "${TARGET_COMPONENTS[@]}"; do
+      if [[ "$selected" == "$component" ]]; then
+        break
+      fi
+    done
+
+    if [[ "$selected" != "$component" ]]; then
+      return 1
+    fi
+  done
+
+  return 0
+}
+
+resolve_manifest_file() {
+  local canonical_manifest="$MANIFESTS_DIR/images-fast-step1.tsv"
+  local partial_manifest="$MANIFESTS_DIR/images-fast-step1-partial-$(date -u +%Y-%m-%dT%H-%M-%SZ).tsv"
+
+  if [[ -z "$MANIFEST_FILE" ]]; then
+    if is_full_initial_manifest_target; then
+      MANIFEST_FILE="$canonical_manifest"
+    else
+      MANIFEST_FILE="$partial_manifest"
+    fi
+    return
+  fi
+
+  if [[ "$MANIFEST_FILE" == "$canonical_manifest" ]] && ! is_full_initial_manifest_target; then
+    echo "Canonical manifest path is reserved for full initial builds. Writing partial build manifest to $partial_manifest"
+    MANIFEST_FILE="$partial_manifest"
+  fi
+}
+
 if [[ "$MODE" == "initial" ]]; then
-  echo "Initial mode: full clean of INESData images in Docker and minikube"
+  if [[ "$SKIP_MINIKUBE_LOAD" -eq 1 ]]; then
+    echo "Initial mode: full clean of INESData images in local Docker (minikube cleanup skipped)"
+  else
+    echo "Initial mode: full clean of INESData images in Docker and minikube"
+  fi
   remove_all_inesdata_images
 fi
 
@@ -376,6 +427,8 @@ if [[ "${#TARGET_COMPONENTS[@]}" -eq 0 ]]; then
   exit 0
 fi
 
+mkdir -p "$MANIFESTS_DIR"
+resolve_manifest_file
 mkdir -p "$(dirname "$MANIFEST_FILE")"
 MANIFEST_TMP="${MANIFEST_FILE}.tmp.$$"
 cleanup_manifest_tmp() {
@@ -407,7 +460,9 @@ for component in "${TARGET_COMPONENTS[@]}"; do
 
   echo
   echo "== Building $component =="
-  prune_component_images_before_build "$image_repo"
+  if [[ "$MODE" != "initial" ]]; then
+    prune_component_images_before_build "$image_repo"
+  fi
   prepare_component_artifacts "$component" "$repo_dir"
 
   build_cmd="docker build -f $dockerfile -t $full_image $extra_args ."

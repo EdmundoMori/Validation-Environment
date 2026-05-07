@@ -115,29 +115,25 @@ class INESDataInfrastructureAdapter:
         print(f"Removed credsStore=desktop from {docker_config_path}")
         return True
 
-    def get_hosts_path(self):
+    def get_hosts_paths(self):
         import sys
 
         if self.is_wsl():
-            return "/mnt/c/Windows/System32/drivers/etc/hosts"
+            return [
+                "/mnt/c/Windows/System32/drivers/etc/hosts",
+                "/etc/hosts",
+            ]
         if sys.platform.startswith("linux"):
-            return "/etc/hosts"
+            return ["/etc/hosts"]
         if sys.platform == "darwin":
-            return "/private/etc/hosts"
-        return None
+            return ["/private/etc/hosts"]
+        return []
 
-    def manage_hosts_entries(self, desired_entries, header_comment="# Dataspace Local Deployment", auto_confirm=None):
-        hosts_path = self.get_hosts_path()
+    def get_hosts_path(self):
+        hosts_paths = self.get_hosts_paths()
+        return hosts_paths[0] if hosts_paths else None
 
-        default_header = "# Dataspace Local Deployment"
-        header_comment = (header_comment or default_header).strip() or default_header
-        if not header_comment.startswith("#"):
-            header_comment = f"# {header_comment}"
-
-        if not hosts_path:
-            print("OS not supported for automatic hosts modification")
-            return
-
+    def _manage_hosts_entries_for_path(self, hosts_path, desired_entries, header_comment, auto_confirm):
         print(f"\nHosts file: {hosts_path}")
 
         try:
@@ -151,12 +147,23 @@ class INESDataInfrastructureAdapter:
 
         def line_matches_entry(line: str, entry: str) -> bool:
             stripped = line.strip()
-            if not stripped.startswith(entry):
+            if not stripped or stripped.startswith("#"):
                 return False
-            if len(stripped) == len(entry):
-                return True
-            next_char = stripped[len(entry)]
-            return next_char.isspace() or next_char == "#"
+
+            line_body = line.split("#", 1)[0].strip()
+            entry_body = entry.split("#", 1)[0].strip()
+            line_parts = line_body.split()
+            entry_parts = entry_body.split()
+
+            if len(line_parts) < 2 or len(entry_parts) < 2:
+                return False
+
+            entry_ip = entry_parts[0]
+            entry_host = entry_parts[1]
+            line_ip = line_parts[0]
+            line_hosts = line_parts[1:]
+
+            return line_ip == entry_ip and entry_host in line_hosts
 
         def entry_present(entry: str) -> bool:
             return any(line_matches_entry(line, entry) for line in lines)
@@ -175,6 +182,7 @@ class INESDataInfrastructureAdapter:
         missing = [entry for entry in desired_entries if not entry_present(entry)]
 
         needs_section_migration = False
+        default_header = "# Dataspace Local Deployment"
         if header_comment != default_header:
             for entry in desired_entries:
                 if entry_present(entry) and not entry_present_under_header(entry, header_comment):
@@ -316,6 +324,21 @@ class INESDataInfrastructureAdapter:
         except OSError as exc:
             print(f"Could not write to hosts file: {exc}")
 
+    def manage_hosts_entries(self, desired_entries, header_comment="# Dataspace Local Deployment", auto_confirm=None):
+        hosts_paths = self.get_hosts_paths()
+
+        default_header = "# Dataspace Local Deployment"
+        header_comment = (header_comment or default_header).strip() or default_header
+        if not header_comment.startswith("#"):
+            header_comment = f"# {header_comment}"
+
+        if not hosts_paths:
+            print("OS not supported for automatic hosts modification")
+            return
+
+        for hosts_path in hosts_paths:
+            self._manage_hosts_entries_for_path(hosts_path, desired_entries, header_comment, auto_confirm)
+
     def deploy_helm_release(
         self,
         release_name,
@@ -377,6 +400,76 @@ class INESDataInfrastructureAdapter:
                 return line.split()[0]
 
         return None
+
+    @staticmethod
+    def _vault_status_command(pod_name, namespace):
+        return f"kubectl exec {pod_name} -n {namespace} -- vault status -format=json"
+
+    def _read_vault_status(self, pod_name, namespace):
+        command = self._vault_status_command(pod_name, namespace)
+
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                text=True,
+                capture_output=True,
+            )
+        except Exception as exc:
+            return None, f"execution error: {exc}"
+
+        stdout_text = (result.stdout or "").strip()
+        stderr_text = (result.stderr or "").strip()
+        diagnostic = "\n".join(part for part in (stdout_text, stderr_text) if part)
+
+        if result.returncode not in (0, 2):
+            if diagnostic:
+                return None, diagnostic
+            return None, f"vault status returned exit code {result.returncode}"
+
+        if not stdout_text:
+            return None, diagnostic or "vault status produced no JSON output"
+
+        try:
+            return json.loads(stdout_text), None
+        except json.JSONDecodeError as exc:
+            if diagnostic:
+                return None, f"{diagnostic}\nJSON decode error: {exc}"
+            return None, f"JSON decode error: {exc}"
+
+    def _load_vault_keys(self):
+        vault_file_path = self.config.vault_keys_path()
+
+        try:
+            with open(vault_file_path, "r", encoding="utf-8") as handle:
+                keys = json.load(handle)
+        except FileNotFoundError:
+            return None, "Vault keys file not found"
+        except json.JSONDecodeError:
+            return None, "Vault keys file corrupted"
+        except OSError as exc:
+            return None, f"Could not read Vault keys file: {exc}"
+
+        return keys, None
+
+    @staticmethod
+    def _extract_vault_keys(keys):
+        unseal_key = (keys or {}).get("unseal_keys_hex", [None])[0]
+        root_token = (keys or {}).get("root_token")
+        return unseal_key, root_token
+
+    def _wait_for_vault_ready(self, pod_name, namespace, timeout, poll_interval):
+        deadline = time.time() + max(int(timeout), 1)
+
+        while time.time() <= deadline:
+            status_data, _error = self._read_vault_status(pod_name, namespace)
+            if status_data and status_data.get("initialized") and not status_data.get("sealed"):
+                print("Vault ready and unsealed")
+                return True
+            time.sleep(max(poll_interval, 1))
+
+        print("Vault did not become ready and unsealed in time")
+        return False
 
     def wait_for_pod_running(self, pod_name, namespace, timeout=None):
         timeout = timeout or self.config.TIMEOUT_NAMESPACE
@@ -691,21 +784,26 @@ class INESDataInfrastructureAdapter:
         if not self.wait_for_pod_running(pod_name, namespace):
             return False
 
-        status_json = self.run_silent(f"kubectl exec {pod_name} -n {namespace} -- vault status -format=json")
+        status_data, status_error = self._read_vault_status(pod_name, namespace)
         initialized = False
         sealed = True
 
-        if status_json:
-            try:
-                data = json.loads(status_json)
-                initialized = data.get("initialized", False)
-                sealed = data.get("sealed", True)
-                print(f"Vault status: initialized={initialized}, sealed={sealed}")
-            except Exception as e:
-                print(f"Error parsing Vault status: {e}")
-                return False
-
         vault_file_path = self.config.vault_keys_path()
+
+        if status_data:
+            initialized = status_data.get("initialized", False)
+            sealed = status_data.get("sealed", True)
+            print(f"Vault status: initialized={initialized}, sealed={sealed}")
+        elif os.path.exists(vault_file_path):
+            print(
+                "Vault status unavailable. Reusing existing Vault keys and assuming the pod needs unseal. "
+                f"Details: {status_error or 'no additional diagnostics'}"
+            )
+            initialized = True
+            sealed = True
+        else:
+            print(f"Could not get Vault status: {status_error or 'no additional diagnostics'}")
+            return False
 
         if not initialized:
             print("Vault not initialized. Running init...")
@@ -729,18 +827,12 @@ class INESDataInfrastructureAdapter:
         else:
             print("Vault already initialized")
 
-        try:
-            with open(vault_file_path, "r") as f:
-                keys = json.load(f)
-        except FileNotFoundError:
-            print("Error: Vault keys file not found")
-            return False
-        except json.JSONDecodeError:
-            print("Error: Vault keys file corrupted")
+        keys, keys_error = self._load_vault_keys()
+        if not keys:
+            print(f"Error: {keys_error}")
             return False
 
-        unseal_key = keys.get("unseal_keys_hex", [None])[0]
-        root_token = keys.get("root_token")
+        unseal_key, root_token = self._extract_vault_keys(keys)
 
         if not unseal_key or not root_token:
             print("Error: Invalid keys in Vault keys file")
@@ -785,15 +877,14 @@ class INESDataInfrastructureAdapter:
         else:
             print("KV v2 engine already enabled")
 
-        final_status_json = self.run_silent(f"kubectl exec {pod_name} -n {namespace} -- vault status -format=json")
-        if not final_status_json:
-            print("Error: Could not get final Vault status")
+        final_status_data, final_status_error = self._read_vault_status(pod_name, namespace)
+        if not final_status_data:
+            print(f"Error: Could not get final Vault status: {final_status_error or 'no additional diagnostics'}")
             return False
 
         try:
-            status_data = json.loads(final_status_json)
-            initialized = status_data.get("initialized", False)
-            sealed = status_data.get("sealed", True)
+            initialized = final_status_data.get("initialized", False)
+            sealed = final_status_data.get("sealed", True)
             print("\nVault final status:")
             print(f"  Initialized: {initialized}")
             print(f"  Sealed: {sealed}\n")
@@ -810,21 +901,35 @@ class INESDataInfrastructureAdapter:
             print("Vault pod not found")
             return False
 
-        status = self.run_silent(f"kubectl exec {pod} -n {self.config.NS_COMMON} -- vault status -format=json")
-        if not status:
-            print("Could not get Vault status")
-            return False
+        status_data, status_error = self._read_vault_status(pod, self.config.NS_COMMON)
+        keys, keys_error = self._load_vault_keys()
 
-        data = json.loads(status)
-        if not data.get("initialized"):
+        if status_data and not status_data.get("initialized"):
             print("Vault not initialized")
             return False
 
-        if data.get("sealed"):
+        should_unseal = False
+        if status_data is None:
+            if not keys:
+                print(f"Could not get Vault status: {status_error or 'no additional diagnostics'}")
+                return False
+            print(
+                "Vault status unavailable. Attempting unseal using existing keys. "
+                f"Details: {status_error or 'no additional diagnostics'}"
+            )
+            should_unseal = True
+        elif status_data.get("sealed"):
+            should_unseal = True
+
+        if should_unseal:
             print("Vault sealed. Running unseal...")
-            with open(self.config.vault_keys_path()) as f:
-                keys = json.load(f)
-            unseal_key = keys["unseal_keys_hex"][0]
+            if not keys:
+                print(f"Vault keys unavailable: {keys_error}")
+                return False
+            unseal_key, _root_token = self._extract_vault_keys(keys)
+            if not unseal_key:
+                print("Vault keys file does not contain an unseal key")
+                return False
             unseal_result = self.run(
                 f"kubectl exec {pod} -n {self.config.NS_COMMON} -- vault operator unseal {unseal_key}",
                 check=False,
@@ -835,23 +940,7 @@ class INESDataInfrastructureAdapter:
         else:
             print("Vault already unsealed")
 
-        deadline = time.time() + max(int(timeout), 1)
-        while time.time() <= deadline:
-            final_status = self.run_silent(
-                f"kubectl exec {pod} -n {self.config.NS_COMMON} -- vault status -format=json"
-            )
-            if final_status:
-                try:
-                    final_data = json.loads(final_status)
-                except json.JSONDecodeError:
-                    final_data = None
-                if final_data and final_data.get("initialized") and not final_data.get("sealed"):
-                    print("Vault ready and unsealed")
-                    return True
-            time.sleep(max(poll_interval, 1))
-
-        print("Vault did not become ready and unsealed in time")
-        return False
+        return self._wait_for_vault_ready(pod, self.config.NS_COMMON, timeout, poll_interval)
 
     def sync_vault_token_to_deployer_config(self):
         vault_json_path = self.config.vault_keys_path()

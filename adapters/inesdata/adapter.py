@@ -95,6 +95,9 @@ class InesdataAdapter:
     def wait_for_all_connectors(self, connectors):
         return self.connectors.wait_for_all_connectors(connectors)
 
+    def validate_connectors_deployment(self, connectors):
+        return self.connectors.validate_connectors_deployment(connectors)
+
     def get_cluster_connectors(self):
         return self.connectors.get_cluster_connectors()
 

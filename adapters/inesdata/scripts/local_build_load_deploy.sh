@@ -150,6 +150,19 @@ run_cmd() {
   fi
 }
 
+is_image_already_deployed() {
+  local full_image="$1"
+  local deployed_images=""
+
+  deployed_images="$(kubectl get deploy -n "$K8S_NAMESPACE" -o jsonpath='{range .items[*]}{range .spec.template.spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true)"
+
+  if [[ -z "$deployed_images" ]]; then
+    return 1
+  fi
+
+  echo "$deployed_images" | grep -Fxq "$full_image"
+}
+
 load_image_into_minikube() {
   local full_image="$1"
   local load_output=""
@@ -159,6 +172,11 @@ load_image_into_minikube() {
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[DRY-RUN] minikube -p \"$MINIKUBE_PROFILE\" image load \"$full_image\""
+    return 0
+  fi
+
+  if is_image_already_deployed "$full_image"; then
+    echo "Image already deployed in namespace $K8S_NAMESPACE; skipping minikube load for $full_image"
     return 0
   fi
 

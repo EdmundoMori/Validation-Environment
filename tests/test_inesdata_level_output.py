@@ -215,6 +215,40 @@ class InesdataLevelOutputTests(unittest.TestCase):
         infrastructure.run.assert_called_once()
         self.assertIn("vault operator unseal abc", infrastructure.run.call_args.args[0])
 
+    def test_read_vault_status_accepts_exit_code_two_for_sealed_vault(self):
+        infrastructure = self._make_infrastructure()
+
+        completed = mock.Mock(
+            returncode=2,
+            stdout='{"initialized": true, "sealed": true}',
+            stderr='command terminated with exit code 2',
+        )
+
+        with mock.patch("adapters.inesdata.infrastructure.subprocess.run", return_value=completed):
+            status_data, status_error = infrastructure._read_vault_status("vault-0", "common")
+
+        self.assertEqual(status_data, {"initialized": True, "sealed": True})
+        self.assertIsNone(status_error)
+
+    def test_ensure_vault_unsealed_unseals_when_vault_status_reports_sealed(self):
+        infrastructure = self._make_infrastructure()
+        infrastructure.get_pod_by_name = lambda *_args, **_kwargs: "vault-0"
+
+        with open(self.config.vault_keys_path(), "w", encoding="utf-8") as handle:
+            handle.write('{"unseal_keys_hex":["abc"],"root_token":"root"}')
+
+        infrastructure._read_vault_status = mock.Mock(
+            side_effect=[
+                ({"initialized": True, "sealed": True}, None),
+                ({"initialized": True, "sealed": False}, None),
+            ]
+        )
+        infrastructure.run = mock.Mock(return_value=object())
+
+        self.assertTrue(infrastructure.ensure_vault_unsealed(timeout=2, poll_interval=1))
+        infrastructure.run.assert_called_once()
+        self.assertIn("vault operator unseal abc", infrastructure.run.call_args.args[0])
+
     def test_deploy_infrastructure_continues_when_helm_fails_but_release_exists(self):
         infrastructure = self._make_infrastructure()
         infrastructure.ensure_wsl_docker_config = lambda: True

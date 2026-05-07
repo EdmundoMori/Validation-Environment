@@ -260,6 +260,36 @@ class INESDataConnectorsAdapter:
             print(f"Management API not ready for {connector_name}")
         return False
 
+    def wait_for_protocol_api_ready(self, connector_name, timeout=180, poll_interval=3):
+        print(f"Waiting for protocol API to be ready: {connector_name}")
+        start = time.time()
+        base_url = self.connector_base_url(connector_name)
+        url = f"{base_url}/protocol/catalog/request"
+        payload = {
+            "@context": {
+                "@vocab": "https://w3id.org/edc/v0.0.1/ns/"
+            }
+        }
+        last_issue = None
+
+        while time.time() - start <= timeout:
+            try:
+                response = requests.post(url, json=payload, timeout=5)
+                if response.status_code < 500 and response.status_code != 404:
+                    print(f"Protocol API ready: {connector_name} (HTTP {response.status_code})")
+                    return True
+                last_issue = f"HTTP {response.status_code}"
+            except Exception as exc:
+                last_issue = str(exc)
+
+            time.sleep(poll_interval)
+
+        if last_issue:
+            print(f"Protocol API not ready for {connector_name}: {last_issue}")
+        else:
+            print(f"Protocol API not ready for {connector_name}")
+        return False
+
     def wait_for_all_connectors(self, connectors):
         print("\nWaiting for all connectors to become ready...\n")
         for connector in connectors:
@@ -938,6 +968,11 @@ class INESDataConnectorsAdapter:
                 print(f"Management API not reachable: {connector}")
                 return False
 
+            print(f"Checking Protocol API availability: {connector}")
+            if not self.wait_for_protocol_api_ready(connector):
+                print(f"Protocol API not reachable: {connector}")
+                return False
+
         print("\nAll connectors reachable\n")
         return True
 
@@ -1038,7 +1073,11 @@ class INESDataConnectorsAdapter:
         all_connectors = list(all_connectors)
         print("\nAll connectors deployed or already existing\n")
         print("Configuring connector hosts...")
-        connector_hosts = self.config_adapter.generate_connector_hosts(all_connectors)
+        connector_hosts = []
+        for ds in dataspaces:
+            connector_hosts.extend(self.config_adapter.generate_hosts(ds["name"]))
+        connector_hosts.extend(self.config_adapter.generate_connector_hosts(all_connectors))
+        connector_hosts = list(dict.fromkeys(connector_hosts))
         self.infrastructure.manage_hosts_entries(connector_hosts)
         self.wait_for_all_connectors(all_connectors)
         return all_connectors

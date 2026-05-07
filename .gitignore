@@ -79,6 +79,7 @@ Thumbs.db
 # =========================
 # LOGS / TEMP
 # =========================
+.inesdata-local/
 *.log
 *.tmp
 *.bak
