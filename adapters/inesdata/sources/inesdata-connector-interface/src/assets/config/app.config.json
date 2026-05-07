@@ -1,5 +1,6 @@
 {
   "managementApiUrl": "http://localhost:19193/management",
+  "strapiUrl": "http://localhost:1337",
   "catalogUrl": "http://localhost:19193/management/federatedcatalog",
   "sharedUrl": "http://localhost:19196/shared",
   "participantId": "connector-c1",
@@ -74,6 +75,6 @@
     "scope": "openid profile email",
     "responseType": "code",
     "showDebugInformation": true,
-    "allowedUrls": "http://localhost:4200,http://connector-c1:4200"
+    "allowedUrls": "http://localhost:4200,http://connector-c1:4200,http://localhost:1337"
   }
 }

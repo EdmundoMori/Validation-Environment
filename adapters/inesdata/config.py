@@ -305,6 +305,8 @@ class INESDataConfigAdapter:
 
         if ds_domain and ds_name:
             hosts.append(f"127.0.0.1 registration-service-{ds_name}.{ds_domain}")
+            hosts.append(f"127.0.0.1 {ds_name}.{ds_domain}")
+            hosts.append(f"127.0.0.1 backend-{ds_name}.{ds_domain}")
 
         return hosts
 

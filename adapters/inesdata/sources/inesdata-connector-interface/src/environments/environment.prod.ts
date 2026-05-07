@@ -8,6 +8,7 @@ export const environment = {
   },
   runtime: {
     managementApiUrl: '',
+    strapiUrl: '',
     catalogUrl: '',
     sharedUrl: "",
     participantId: "",

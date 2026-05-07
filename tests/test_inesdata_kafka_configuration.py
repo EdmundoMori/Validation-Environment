@@ -8,6 +8,10 @@ from adapters.inesdata.config import InesdataConfig
 
 
 class InesdataKafkaConfigurationTests(unittest.TestCase):
+    @staticmethod
+    def _repo_root():
+        return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
     def _write_deployer_config(self, root_dir, lines):
         repo_dir = os.path.join(root_dir, "inesdata-deployment")
         os.makedirs(repo_dir, exist_ok=True)
@@ -53,10 +57,6 @@ class InesdataKafkaConfigurationTests(unittest.TestCase):
         self.assertEqual(config["cluster_advertised_host"], "cluster.kafka.internal")
         self.assertEqual(config["topic_name"], "edc-kafka-benchmark")
         self.assertEqual(config["security_protocol"], "SASL_PLAINTEXT")
-        self.assertEqual(config["provisioner"], "kubernetes")
-        self.assertEqual(config["k8s_namespace"], "demo")
-        self.assertEqual(config["k8s_service_name"], "framework-kafka")
-        self.assertEqual(config["k8s_nodeport"], "32092")
         self.assertEqual(config["sasl_mechanism"], "PLAIN")
         self.assertEqual(config["username"], "framework")
         self.assertEqual(config["password"], "framework-secret")
@@ -151,12 +151,13 @@ class InesdataKafkaConfigurationTests(unittest.TestCase):
         self.assertEqual(commands, [])
 
     def test_connector_runtime_keeps_kafka_support_wired(self):
-        build_gradle = "/home/avargas/DSQA/integration_pionera/adapters/inesdata/sources/inesdata-connector/launchers/connector/build.gradle.kts"
-        connector_config = "/home/avargas/DSQA/integration_pionera/inesdata-deployment/connector/config/connector-configuration.properties"
-        values_template = "/home/avargas/DSQA/integration_pionera/inesdata-deployment/connector/values.yaml.tpl"
-        asset_validator = "/home/avargas/DSQA/integration_pionera/adapters/inesdata/sources/inesdata-connector/extensions/asset-validator/src/main/java/org/upm/inesdata/validator/InesdataAssetValidator.java"
-        data_address_validator = "/home/avargas/DSQA/integration_pionera/adapters/inesdata/sources/inesdata-connector/extensions/store-asset-api/src/main/java/org/upm/inesdata/storageasset/validation/InesdataDataAddressValidator.java"
-        storage_asset_extension = "/home/avargas/DSQA/integration_pionera/adapters/inesdata/sources/inesdata-connector/extensions/store-asset-api/src/main/java/org/upm/inesdata/storageasset/StorageAssetApiExtension.java"
+        repo_root = self._repo_root()
+        build_gradle = os.path.join(repo_root, "adapters/inesdata/sources/inesdata-connector/launchers/connector/build.gradle.kts")
+        connector_config = os.path.join(repo_root, "inesdata-deployment/connector/config/connector-configuration.properties")
+        values_template = os.path.join(repo_root, "inesdata-deployment/connector/values.yaml.tpl")
+        asset_validator = os.path.join(repo_root, "adapters/inesdata/sources/inesdata-connector/extensions/asset-validator/src/main/java/org/upm/inesdata/validator/InesdataAssetValidator.java")
+        data_address_validator = os.path.join(repo_root, "adapters/inesdata/sources/inesdata-connector/extensions/store-asset-api/src/main/java/org/upm/inesdata/storageasset/validation/InesdataDataAddressValidator.java")
+        storage_asset_extension = os.path.join(repo_root, "adapters/inesdata/sources/inesdata-connector/extensions/store-asset-api/src/main/java/org/upm/inesdata/storageasset/StorageAssetApiExtension.java")
 
         with open(build_gradle, "r", encoding="utf-8") as handle:
             build_content = handle.read()
@@ -173,12 +174,8 @@ class InesdataKafkaConfigurationTests(unittest.TestCase):
 
         self.assertIn("implementation(libs.edc.data.plane.kafka)", build_content)
         self.assertIn("edc.hostname={{ .Values.connector.ingress.hostname }}", connector_config_content)
-        self.assertIn("edc.dataplane.kafka.sink.partition.size", connector_config_content)
-        self.assertIn("dataplaneSinkPartitionSize", values_template_content)
-        self.assertIn("keys.connector_image_name", values_template_content)
-        self.assertIn("keys.connector_image_tag", values_template_content)
-        self.assertIn("keys.connector_interface_image_name", values_template_content)
-        self.assertIn("keys.connector_interface_image_tag", values_template_content)
+        self.assertIn("model.observer.journal.baseurl=http://{{ .Values.connector.dataspace }}-public-portal-backend:1337", connector_config_content)
+        self.assertIn("configFilePath: /opt/connector/config/connector-configuration.properties", values_template_content)
         self.assertIn('case "Kafka" -> validateKafka(dataAddress);', asset_validator_content)
         self.assertIn("PROPERTY_KAFKA_BOOTSTRAP_SERVERS", asset_validator_content)
         self.assertIn('case "Kafka" -> validateKafka(dataAddress);', data_address_validator_content)

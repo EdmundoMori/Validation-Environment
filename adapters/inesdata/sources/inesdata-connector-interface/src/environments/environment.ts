@@ -12,6 +12,7 @@ export const environment = {
   },
   runtime: {
     managementApiUrl: "http://localhost:19193/management",
+    strapiUrl: "http://localhost:1337",
     catalogUrl: "http://localhost:19193/management/federatedcatalog",
     sharedUrl: "http://localhost:19196/shared",
     participantId: "connector-c1",
