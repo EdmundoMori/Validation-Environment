@@ -1117,6 +1117,35 @@ def step_3_dataspace(args, adapter_bootstrap, manifest_path: str):
     return selected_manifest
 
 
+def _force_restart_connector_deployments(args, connectors):
+    connector_names = [connector for connector in (connectors or []) if connector]
+    if not connector_names:
+        return
+
+    namespace = shlex.quote(getattr(args, "namespace", "demo") or "demo")
+    print("Force restarting connector deployments before backend health validation...")
+
+    for connector in connector_names:
+        deployment_name = shlex.quote(connector)
+        if run(
+            f"kubectl rollout restart deployment/{deployment_name} -n {namespace}",
+            check=False,
+        ) is None:
+            raise RuntimeError(
+                f"Could not force restart connector deployment '{connector}' before backend validation"
+            )
+
+    for connector in connector_names:
+        deployment_name = shlex.quote(connector)
+        if run(
+            f"kubectl rollout status deployment/{deployment_name} -n {namespace} --timeout=180s",
+            check=False,
+        ) is None:
+            raise RuntimeError(
+                f"Connector deployment '{connector}' did not become ready after forced restart"
+            )
+
+
 def step_4_connectors(args, adapter_bootstrap, manifest_path: str):
     print("\n[Step 5/8] Connectors deployment (local images)")
     selected_manifest = _select_manifest_for_deploy(args, manifest_path, "connectors")
@@ -1124,6 +1153,7 @@ def step_4_connectors(args, adapter_bootstrap, manifest_path: str):
     connectors = adapter_bootstrap.deploy_connectors()
     print("Applying local connector images...")
     run_local_image_deploy(args, selected_manifest, deploy_target="connectors")
+    _force_restart_connector_deployments(args, connectors)
 
     if not adapter_bootstrap.validate_connectors_deployment(connectors):
         raise RuntimeError(
@@ -1154,9 +1184,10 @@ def step_5_validation(args, adapter, adapter_bootstrap, manifest_path: str):
         run_local_image_deploy(args, selected_manifest, deploy_target="dataspace")
 
         print("Recovery: bootstrap connectors")
-        adapter_bootstrap.deploy_connectors()
+        connectors = adapter_bootstrap.deploy_connectors()
         print("Recovery: apply local connector images")
         run_local_image_deploy(args, selected_manifest, deploy_target="connectors")
+        _force_restart_connector_deployments(args, connectors)
 
         _ensure_validation_prerequisites(args, adapter)
 

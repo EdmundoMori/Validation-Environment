@@ -122,7 +122,7 @@ class InesdataLocalDeployTests(unittest.TestCase):
                 )
 
     def test_step_4_connectors_requires_backend_health(self):
-        args = SimpleNamespace()
+        args = SimpleNamespace(namespace="demo")
         adapter_bootstrap = mock.Mock()
         adapter_bootstrap.deploy_connectors.return_value = ["conn-a", "conn-b"]
         adapter_bootstrap.validate_connectors_deployment.return_value = False
@@ -131,11 +131,89 @@ class InesdataLocalDeployTests(unittest.TestCase):
             inesdata_local_deploy,
             "_select_manifest_for_deploy",
             return_value="/tmp/manifest.tsv",
-        ), mock.patch.object(inesdata_local_deploy, "run_local_image_deploy"):
+        ), mock.patch.object(inesdata_local_deploy, "run_local_image_deploy"), mock.patch.object(
+            inesdata_local_deploy,
+            "_force_restart_connector_deployments",
+        ) as restart_mock:
             with self.assertRaisesRegex(RuntimeError, "connector backend health checks failed"):
                 inesdata_local_deploy.step_4_connectors(args, adapter_bootstrap, "")
 
+        restart_mock.assert_called_once_with(args, ["conn-a", "conn-b"])
         adapter_bootstrap.validate_connectors_deployment.assert_called_once_with(["conn-a", "conn-b"])
+
+    def test_step_4_connectors_restarts_before_backend_health_check(self):
+        args = SimpleNamespace(namespace="demo")
+        adapter_bootstrap = mock.Mock()
+        adapter_bootstrap.deploy_connectors.return_value = ["conn-a", "conn-b"]
+        call_order = []
+
+        def record_restart(*_args, **_kwargs):
+            call_order.append("restart")
+
+        def record_validate(_connectors):
+            call_order.append("validate")
+            return True
+
+        adapter_bootstrap.validate_connectors_deployment.side_effect = record_validate
+
+        with mock.patch.object(
+            inesdata_local_deploy,
+            "_select_manifest_for_deploy",
+            return_value="/tmp/manifest.tsv",
+        ), mock.patch.object(inesdata_local_deploy, "run_local_image_deploy"), mock.patch.object(
+            inesdata_local_deploy,
+            "_force_restart_connector_deployments",
+            side_effect=record_restart,
+        ):
+            manifest_path = inesdata_local_deploy.step_4_connectors(args, adapter_bootstrap, "")
+
+        self.assertEqual(manifest_path, "/tmp/manifest.tsv")
+        self.assertEqual(call_order, ["restart", "validate"])
+
+    def test_step_5_validation_recovery_restarts_connectors_before_retry(self):
+        args = SimpleNamespace(
+            namespace="demo",
+            skip_validation=False,
+            manual_check_timeout=5,
+            manual_ready=True,
+        )
+        adapter = mock.Mock()
+        adapter_bootstrap = mock.Mock()
+        adapter_bootstrap.deploy_connectors.return_value = ["conn-a", "conn-b"]
+        call_order = []
+
+        def ensure_side_effect(*_args, **_kwargs):
+            call_order.append("ensure")
+            if call_order.count("ensure") == 1:
+                raise RuntimeError("backends not healthy")
+            return None
+
+        with mock.patch.object(
+            inesdata_local_deploy,
+            "_ensure_validation_prerequisites",
+            side_effect=ensure_side_effect,
+        ), mock.patch.object(
+            inesdata_local_deploy,
+            "_ensure_manual_prerequisites_for_recovery",
+        ), mock.patch.object(
+            inesdata_local_deploy,
+            "_select_manifest_for_deploy",
+            return_value="/tmp/manifest.tsv",
+        ), mock.patch.object(
+            inesdata_local_deploy,
+            "run_local_image_deploy",
+        ), mock.patch.object(
+            inesdata_local_deploy,
+            "_force_restart_connector_deployments",
+            side_effect=lambda *_args, **_kwargs: call_order.append("restart"),
+        ) as restart_mock, mock.patch.object(
+            inesdata_local_deploy,
+            "run_validation_pipeline",
+        ):
+            inesdata_local_deploy.step_5_validation(args, adapter, adapter_bootstrap, "")
+
+        restart_mock.assert_called_once_with(args, ["conn-a", "conn-b"])
+        self.assertEqual(call_order, ["ensure", "restart", "ensure"])
 
     def test_ensure_validation_prerequisites_requires_healthy_backends(self):
         args = SimpleNamespace(namespace="demo")

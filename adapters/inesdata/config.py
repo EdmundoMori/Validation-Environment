@@ -102,6 +102,18 @@ class InesdataConfig:
         return os.path.join(cls.registration_service_dir(), f"values-{cls.dataspace_name()}.yaml")
 
     @classmethod
+    def public_portal_dir(cls):
+        return os.path.join(cls.repo_dir(), "dataspace", "public-portal")
+
+    @classmethod
+    def public_portal_values_file(cls):
+        return os.path.join(cls.public_portal_dir(), f"values-{cls.dataspace_name()}.yaml")
+
+    @classmethod
+    def helm_release_pp(cls):
+        return f"{cls.dataspace_name()}-dataspace-pp"
+
+    @classmethod
     def registration_db_name(cls):
         return f"{cls.dataspace_name()}_rs"
 

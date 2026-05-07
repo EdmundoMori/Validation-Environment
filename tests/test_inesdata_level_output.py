@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -77,8 +78,17 @@ class LevelOutputConfig:
     def registration_service_dir(self):
         return os.path.join(self.repo_dir(), "dataspace", "registration-service")
 
+    def public_portal_dir(self):
+        return os.path.join(self.repo_dir(), "dataspace", "public-portal")
+
+    def public_portal_values_file(self):
+        return os.path.join(self.public_portal_dir(), "values.yaml")
+
     def helm_release_rs(self):
         return "registration-service"
+
+    def helm_release_pp(self):
+        return "public-portal"
 
 
 class LevelOutputConfigAdapter:
@@ -108,10 +118,32 @@ class InesdataLevelOutputTests(unittest.TestCase):
         self.config = LevelOutputConfig(self.tmpdir.name)
         os.makedirs(self.config.common_dir(), exist_ok=True)
         os.makedirs(self.config.registration_service_dir(), exist_ok=True)
+        os.makedirs(self.config.public_portal_dir(), exist_ok=True)
         with open(self.config.values_path(), "w", encoding="utf-8") as handle:
             handle.write("key: value\n")
         with open(self.config.registration_values_file(), "w", encoding="utf-8") as handle:
             handle.write("key: value\n")
+        with open(self.config.public_portal_values_file(), "w", encoding="utf-8") as handle:
+            handle.write(
+                "services:\n"
+                "  db:\n"
+                "    portal:\n"
+                "      user: webportal\n"
+                "      password: new-password\n"
+                "backend:\n"
+                "  app:\n"
+                "    keys: app-keys\n"
+                "  api:\n"
+                "    token:\n"
+                "      salt: api-salt\n"
+                "  jwt:\n"
+                "    secret:\n"
+                "      core: jwt-core\n"
+                "      admin: jwt-admin\n"
+                "  oauth2:\n"
+                "    username: strapi-user\n"
+                "    password: strapi-password\n"
+            )
 
         self.config_adapter = LevelOutputConfigAdapter()
 
@@ -316,10 +348,11 @@ class InesdataLevelOutputTests(unittest.TestCase):
         infrastructure.ensure_local_infra_access = lambda: True
         infrastructure.ensure_vault_unsealed = lambda: True
         infrastructure.deploy_helm_release = lambda *_args, **_kwargs: True
-        infrastructure.wait_for_namespace_pods = lambda *_args, **_kwargs: True
         infrastructure.verify_dataspace_ready_for_level4 = lambda: (True, None)
         deployment.wait_for_keycloak_admin_ready = lambda *_args, **_kwargs: True
         deployment.restart_registration_service = lambda: None
+        deployment._reconcile_public_portal_release_if_needed = lambda: None
+        deployment._wait_for_dataspace_deployments = lambda: True
         deployment.update_helm_values_with_host_aliases = lambda *_args, **_kwargs: None
 
         output = io.StringIO()
@@ -337,6 +370,81 @@ class InesdataLevelOutputTests(unittest.TestCase):
         rendered = output.getvalue()
         self.assertEqual(rendered.count("LEVEL 3 - DATASPACE"), 1)
         self.assertEqual(rendered.count("LEVEL 3 COMPLETE"), 1)
+
+    def test_deploy_dataspace_reconciles_public_portal_before_waiting(self):
+        infrastructure = self._make_infrastructure()
+        infrastructure.ensure_local_infra_access = lambda: True
+        infrastructure.ensure_vault_unsealed = lambda: True
+        infrastructure.verify_dataspace_ready_for_level4 = lambda: (True, None)
+        infrastructure.wait_for_namespace_pods = mock.Mock(side_effect=AssertionError("namespace-wide wait should not be used"))
+        infrastructure.deploy_helm_release = mock.Mock(return_value=True)
+
+        deployment = INESDataDeploymentAdapter(
+            run=lambda cmd, **_kwargs: "127.0.0.1" if cmd == "minikube ip" else object(),
+            run_silent=self._run_silent,
+            auto_mode_getter=lambda: True,
+            infrastructure_adapter=infrastructure,
+            config_adapter=self.config_adapter,
+            config_cls=self.config,
+        )
+        deployment.connectors_adapter = FakeConnectorsAdapter()
+        deployment.wait_for_keycloak_admin_ready = lambda *_args, **_kwargs: True
+        deployment.update_helm_values_with_host_aliases = lambda *_args, **_kwargs: None
+        deployment.restart_registration_service = mock.Mock()
+        deployment.restart_public_portal_backend = mock.Mock()
+        deployment._public_portal_release_needs_reconcile = mock.Mock(return_value=True)
+        deployment._wait_for_dataspace_deployments = mock.Mock(return_value=True)
+
+        with mock.patch(
+            "adapters.inesdata.deployment.ensure_python_requirements",
+            lambda *_args, **_kwargs: None,
+        ), mock.patch(
+            "adapters.inesdata.deployment.requests.get",
+            return_value=mock.Mock(status_code=200),
+        ):
+            deployment.deploy_dataspace()
+
+        self.assertEqual(infrastructure.deploy_helm_release.call_count, 2)
+        registration_call = infrastructure.deploy_helm_release.call_args_list[0]
+        portal_call = infrastructure.deploy_helm_release.call_args_list[1]
+        self.assertEqual(registration_call.args[0], "registration-service")
+        self.assertEqual(portal_call.args[0], "public-portal")
+        self.assertEqual(portal_call.kwargs["cwd"], self.config.public_portal_dir())
+        self.assertEqual(portal_call.args[2], os.path.basename(self.config.public_portal_values_file()))
+        deployment.restart_public_portal_backend.assert_called_once_with()
+        deployment._wait_for_dataspace_deployments.assert_called_once_with()
+
+    def test_public_portal_release_needs_reconcile_when_secret_password_is_stale(self):
+        secret_payload = {
+            "data": {
+                "DATABASE_USERNAME": "d2VicG9ydGFs",
+                "DATABASE_PASSWORD": "b2xkLXBhc3N3b3Jk",
+                "JWT_SECRET": "and0LWNvcmU=",
+                "ADMIN_JWT_SECRET": "and0LWFkbWlu",
+                "APP_KEYS": "YXBwLWtleXM=",
+                "API_TOKEN_SALT": "YXBpLXNhbHQ=",
+                "TOKEN_USERNAME": "c3RyYXBpLXVzZXI=",
+                "TOKEN_PASSWORD": "c3RyYXBpLXBhc3N3b3Jk",
+            }
+        }
+
+        run = mock.Mock(side_effect=[
+            "deployment.apps/demo-public-portal-backend",
+            json.dumps(secret_payload),
+        ])
+
+        deployment = INESDataDeploymentAdapter(
+            run=run,
+            run_silent=self._run_silent,
+            auto_mode_getter=lambda: True,
+            infrastructure_adapter=self._make_infrastructure(),
+            config_adapter=self.config_adapter,
+            config_cls=self.config,
+        )
+
+        self.assertTrue(
+            deployment._public_portal_release_needs_reconcile(self.config.public_portal_values_file())
+        )
 
     def test_wait_for_keycloak_admin_ready_retries_until_token_is_available(self):
         deployment = INESDataDeploymentAdapter(
@@ -604,6 +712,90 @@ class InesdataLevelOutputTests(unittest.TestCase):
 
         self.assertTrue(result)
         self.assertIn("Namespace 'ingress-nginx' is stable", output.getvalue())
+
+    def test_wait_for_namespace_stability_can_ignore_unrelated_connector_errors(self):
+        infrastructure = self._make_infrastructure()
+        infrastructure.config.TIMEOUT_NAMESPACE = 1
+        infrastructure._pod_snapshot = lambda *_args, **_kwargs: [
+            {
+                "name": "conn-company-demo-669b7fbc7b-qq2qq",
+                "ready": "0/1",
+                "status": "Error",
+                "restarts": "0",
+            },
+            {
+                "name": "demo-public-portal-backend-d65c75444-rdmp2",
+                "ready": "1/1",
+                "status": "Running",
+                "restarts": "0",
+            },
+            {
+                "name": "demo-public-portal-frontend-88ccd66b-cfgjb",
+                "ready": "1/1",
+                "status": "Running",
+                "restarts": "0",
+            },
+            {
+                "name": "demo-registration-service-99b6c4dcd-8bjrj",
+                "ready": "1/1",
+                "status": "Running",
+                "restarts": "0",
+            },
+        ]
+
+        clock = iter([0.0, 0.0, 0.01, 0.02, 0.03])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch(
+            "adapters.inesdata.infrastructure.time.time",
+            side_effect=lambda: next(clock),
+        ), mock.patch(
+            "adapters.inesdata.infrastructure.time.sleep",
+            return_value=None,
+        ):
+            result = infrastructure.wait_for_namespace_stability(
+                "demo",
+                duration=0.01,
+                poll_interval=0,
+                pod_name_prefixes=(
+                    "demo-registration-service",
+                    "demo-public-portal-backend",
+                    "demo-public-portal-frontend",
+                ),
+            )
+
+        self.assertTrue(result)
+        self.assertIn("Namespace 'demo' is stable", output.getvalue())
+
+    def test_verify_dataspace_ready_for_level4_scopes_stability_to_dataspace_pods(self):
+        infrastructure = self._make_infrastructure()
+        seen = {}
+
+        def fake_wait(namespace, duration=15, poll_interval=3, pod_name_prefixes=None):
+            seen["namespace"] = namespace
+            seen["duration"] = duration
+            seen["poll_interval"] = poll_interval
+            seen["pod_name_prefixes"] = pod_name_prefixes
+            return True
+
+        infrastructure.wait_for_namespace_stability = fake_wait
+        infrastructure.wait_for_registration_service_liquibase = lambda *_args, **_kwargs: None
+        infrastructure.wait_for_registration_service_schema = lambda *_args, **_kwargs: True
+
+        ready, cause = infrastructure.verify_dataspace_ready_for_level4()
+
+        self.assertTrue(ready)
+        self.assertIsNone(cause)
+        self.assertEqual(seen["namespace"], "demo-ns")
+        self.assertEqual(seen["duration"], 12)
+        self.assertEqual(seen["poll_interval"], 3)
+        self.assertEqual(
+            seen["pod_name_prefixes"],
+            (
+                "demo-registration-service",
+                "demo-public-portal-backend",
+                "demo-public-portal-frontend",
+            ),
+        )
 
     def test_wait_for_namespace_pods_ignores_keycloak_config_cli_error(self):
         infrastructure = self._make_infrastructure()

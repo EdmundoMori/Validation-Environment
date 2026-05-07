@@ -1306,7 +1306,14 @@ class INESDataInfrastructureAdapter:
             })
         return snapshot
 
-    def wait_for_namespace_stability(self, namespace, duration=15, poll_interval=3):
+    @staticmethod
+    def _filter_relevant_pods_by_prefixes(snapshot, pod_name_prefixes=None):
+        prefixes = tuple(prefix for prefix in (pod_name_prefixes or ()) if prefix)
+        if not prefixes:
+            return snapshot
+        return [pod for pod in snapshot if any(pod["name"].startswith(prefix) for prefix in prefixes)]
+
+    def wait_for_namespace_stability(self, namespace, duration=15, poll_interval=3, pod_name_prefixes=None):
         """Observe namespace health during a stability window."""
         print(f"\nObserving namespace '{namespace}' stability for {duration}s...")
         last_issue = None
@@ -1332,8 +1339,20 @@ class INESDataInfrastructureAdapter:
 
                 relevant_pods.append(pod)
 
+            relevant_pods = self._filter_relevant_pods_by_prefixes(
+                relevant_pods,
+                pod_name_prefixes=pod_name_prefixes,
+            )
+
             if not relevant_pods:
-                last_issue = f"no relevant pods found in namespace '{namespace}'"
+                if pod_name_prefixes:
+                    joined_prefixes = ", ".join(pod_name_prefixes)
+                    last_issue = (
+                        f"no relevant pods found in namespace '{namespace}' "
+                        f"for prefixes: {joined_prefixes}"
+                    )
+                else:
+                    last_issue = f"no relevant pods found in namespace '{namespace}'"
                 stable_since = None
                 time.sleep(poll_interval)
                 continue
@@ -1416,7 +1435,18 @@ class INESDataInfrastructureAdapter:
 
     def verify_dataspace_ready_for_level4(self):
         """Ensure Level 3 leaves dataspace services stable enough for Level 4."""
-        if not self.wait_for_namespace_stability(self.config.namespace_demo(), duration=12, poll_interval=3):
+        dataspace_prefixes = (
+            f"{self._dataspace_name()}-registration-service",
+            f"{self._dataspace_name()}-public-portal-backend",
+            f"{self._dataspace_name()}-public-portal-frontend",
+        )
+
+        if not self.wait_for_namespace_stability(
+            self.config.namespace_demo(),
+            duration=12,
+            poll_interval=3,
+            pod_name_prefixes=dataspace_prefixes,
+        ):
             return False, "dataspace namespace did not remain stable"
 
         self.wait_for_registration_service_liquibase(timeout=60, poll_interval=3)
