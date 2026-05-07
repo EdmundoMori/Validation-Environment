@@ -465,7 +465,7 @@ class InesdataLevelOutputTests(unittest.TestCase):
 
         self.assertTrue(result)
 
-    def test_wait_for_keycloak_admin_ready_falls_back_to_local_port_forward(self):
+    def test_wait_for_keycloak_admin_ready_retries_after_connection_error_without_port_forward(self):
         infrastructure = self._make_infrastructure()
         infrastructure.port_forward_service = mock.Mock(return_value=True)
         deployment = INESDataDeploymentAdapter(
@@ -498,7 +498,7 @@ class InesdataLevelOutputTests(unittest.TestCase):
             )
 
         self.assertTrue(result)
-        infrastructure.port_forward_service.assert_called_once_with("common", "keycloak", 18081, 8080, quiet=True)
+        infrastructure.port_forward_service.assert_not_called()
 
     def test_wait_for_level2_service_pods_allows_pre_setup_vault_running_state(self):
         infrastructure = self._make_infrastructure()
@@ -592,7 +592,7 @@ class InesdataLevelOutputTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertIn("Core services detected", output.getvalue())
 
-    def test_deploy_infrastructure_uses_short_timeout_for_first_common_services_install(self):
+    def test_deploy_infrastructure_uses_minimum_timeout_for_first_common_services_install(self):
         infrastructure = self._make_infrastructure()
         infrastructure.ensure_wsl_docker_config = lambda: True
         infrastructure.sync_common_values = lambda: None
@@ -616,7 +616,7 @@ class InesdataLevelOutputTests(unittest.TestCase):
 
         infrastructure.deploy_infrastructure()
 
-        self.assertEqual(seen.get("timeout_seconds"), 45)
+        self.assertEqual(seen.get("timeout_seconds"), 180)
 
     def test_deploy_infrastructure_does_not_force_short_timeout_for_existing_common_release(self):
         infrastructure = self._make_infrastructure()
